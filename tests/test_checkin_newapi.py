@@ -15,6 +15,7 @@ def _mock_httpx_client(monkeypatch, handler):
 		return real_client(**kwargs)
 
 	monkeypatch.setattr(checkin.httpx, 'Client', fake_client)
+	monkeypatch.setattr('checkin.get_waf_cookies_fast', lambda *args, **kwargs: {'acw_sc__v2': 'mock_waf'})
 
 
 @pytest.mark.asyncio

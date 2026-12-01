@@ -23,7 +23,8 @@ def test_builtin_anyrouter_uses_newapi_v1_defaults(monkeypatch):
 	assert anyrouter.login_api_path == '/api/user/login'
 	assert anyrouter.sign_in_path == '/api/user/checkin'
 	assert anyrouter.user_info_path == '/api/user/self'
-	assert anyrouter.bypass_method is None
+	assert anyrouter.bypass_method == 'waf_cookies'
+	assert set(anyrouter.waf_cookie_names) == {'acw_tc', 'cdn_sec_tc', 'acw_sc__v2'}
 	assert anyrouter.api_login is True
 
 

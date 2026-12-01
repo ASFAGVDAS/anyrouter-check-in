@@ -37,6 +37,7 @@ from utils.config import AccountConfig, AppConfig, load_accounts_config
 from utils.debug import debug_print, is_debug_enabled
 from utils.notify import notify
 from utils.proxy import get_playwright_proxy, get_proxy_server
+from utils.waf import extract_and_solve_waf, get_waf_cookies_fast
 
 load_dotenv()
 
@@ -251,6 +252,11 @@ def get_user_info(client, headers, user_info_url: str):
 	"""获取用户信息"""
 	try:
 		response = client.get(user_info_url, headers=headers, timeout=30)
+		if 'arg1=' in response.text:
+			waf_token = extract_and_solve_waf(response.text)
+			if waf_token:
+				client.cookies.set('acw_sc__v2', waf_token)
+				response = client.get(user_info_url, headers=headers, timeout=30)
 
 		if response.status_code == 200:
 			data = response.json()
@@ -296,6 +302,17 @@ def login_via_api(
 			headers=login_headers,
 			timeout=30,
 		)
+		if 'arg1=' in response.text:
+			waf_token = extract_and_solve_waf(response.text)
+			if waf_token:
+				client.cookies.set('acw_sc__v2', waf_token)
+				response = client.post(
+					login_url,
+					params={'turnstile': ''},
+					json={'username': username, 'password': password},
+					headers=login_headers,
+					timeout=30,
+				)
 	except Exception as e:
 		print(f'[FAILED] {account_name}: API login request failed - {str(e)[:80]}')
 		return None
@@ -334,20 +351,26 @@ def login_via_api(
 
 
 async def prepare_cookies(account_name: str, provider_config, user_cookies: dict) -> dict | None:
-	"""准备请求所需的 cookies（可能包含 WAF cookies）"""
+	"""准备请求所需的 cookies（优先使用轻量级快速 WAF 解析器）"""
 	waf_cookies = {}
 
 	if provider_config.needs_waf_cookies():
-		login_url = f'{provider_config.domain}{provider_config.login_path}'
-		waf_cookies = await get_waf_cookies_with_browser(
-			account_name,
-			login_url,
-			provider_config.waf_cookie_names,
-			use_proxy=provider_config.use_proxy,
-		)
-		if not waf_cookies:
-			print(f'[FAILED] {account_name}: Unable to get WAF cookies')
-			return None
+		proxy_url = get_proxy_server(use_proxy=provider_config.use_proxy)
+		fast_cookies = get_waf_cookies_fast(provider_config.domain, proxy=proxy_url)
+		if fast_cookies and 'acw_sc__v2' in fast_cookies:
+			print(f'[INFO] {account_name}: Solved WAF cookies via fast solver')
+			waf_cookies = fast_cookies
+		else:
+			login_url = f'{provider_config.domain}{provider_config.login_path}'
+			waf_cookies = await get_waf_cookies_with_browser(
+				account_name,
+				login_url,
+				provider_config.waf_cookie_names,
+				use_proxy=provider_config.use_proxy,
+			)
+			if not waf_cookies:
+				print(f'[FAILED] {account_name}: Unable to get WAF cookies')
+				return None
 	else:
 		print(f'[INFO] {account_name}: Bypass WAF not required, proceeding directly')
 
@@ -363,6 +386,11 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 
 	sign_in_url = f'{provider_config.domain}{provider_config.sign_in_path}'
 	response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
+	if 'arg1=' in response.text:
+		waf_token = extract_and_solve_waf(response.text)
+		if waf_token:
+			client.cookies.set('acw_sc__v2', waf_token)
+			response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
 
 	print(f'[RESPONSE] {account_name}: Response status code {response.status_code}')
 
