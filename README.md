@@ -30,23 +30,25 @@
 
 ### 2. 获取账号信息
 
-对于每个需要签到的账号，你需要获取：(可借助 [在线 Secrets 配置生成器](https://millylee.github.io/anyrouter-check-in/))
+AnyRouter 已升级至新版 New API（`v1.0+`），签到接口为 `POST /api/user/checkin`，认证方式改为 `Authorization: Bearer <token>`（不再接受旧版 `session` Cookie）。推荐以下两种配置方式：
 
-1. **Cookies**: 用于身份验证
-2. **API User**: 用于请求头的 new-api-user 参数（自己配置其它平台时该值需要注意匹配）
+#### 方式 1：个人访问令牌（`access_token`，推荐）
 
-#### 获取 Cookies：
+适合所有账号（包括 GitHub / LinuxDO 第三方登录用户），无需存放登录密码：
 
-1. 打开浏览器，访问 https://anyrouter.top/
-2. 登录你的账户
-3. 打开开发者工具 (F12)
-4. 切换到 "Application" 或 "存储" 选项卡
-5. 找到 "Cookies" 选项
-6. 复制所有 cookies
+1. 打开浏览器并登录 `https://anyrouter.top/`
+2. 进入个人设置中的**访问令牌（Access Tokens）**页面，新建一个令牌
+3. 按最小权限勾选以下权限（Scopes）：
+   - `wallet:write`（必需）：允许调用 `POST /api/user/checkin` 执行签到
+   - `profile:read`（可选，推荐）：允许调用 `GET /api/user/self` 查询签到前后余额变化
+   - `wallet:read`（可选）：允许查询签到记录
+4. 复制生成的令牌，配置为账号的 `access_token` 字段
 
-#### 获取 API User：
+#### 方式 2：用户名/邮箱 + 密码（`username` / `email` + `password`）
 
-按照下方图片教程操作获得。
+适合已设置密码且未开启 2FA 的账号：脚本会自动调用 `POST /api/user/login` 换取短期 Bearer Token 再执行签到（如站点开启人机验证 Turnstile 或账号开启 2FA，请改用方式 1）。
+
+> 如需兼容仍使用旧版 `session` Cookie 认证的其他 NewAPI / OneAPI 平台（例如 `agentrouter`），仍可继续配置 `cookies` 与 `api_user`。
 
 ### 3. 设置 GitHub Environment Secret
 
@@ -65,12 +67,16 @@
 ```json
 [
   {
-    "name": "我的主账号",
-    "email": "account1@example.com",
+    "name": "AnyRouter 主账号（PAT 令牌，推荐）",
+    "access_token": "你的个人访问令牌"
+  },
+  {
+    "name": "AnyRouter 账密账号",
+    "username": "account1_or_email@example.com",
     "password": "account1_password"
   },
   {
-    "name": "备用账号",
+    "name": "AgentRouter 备用账号",
     "provider": "agentrouter",
     "email": "account2@example.com",
     "password": "account2_password"
@@ -80,9 +86,9 @@
 
 **字段说明**：
 
-- `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
-- `cookies`：兼容旧版的 session cookies 登录方式
-- `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
+- `access_token`（推荐）：新版 New API 个人访问令牌（PAT），无需 `api_user` 和 `cookies`
+- `username` / `email` + `password`：账密登录方式；`anyrouter` 默认调用官方登录 API 获取短期 Bearer Token，`agentrouter` 走浏览器登录
+- `cookies` + `api_user`：兼容旧版 session cookies 认证平台
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
 
@@ -258,8 +264,9 @@
 **内置配置说明**：
 
 - `anyrouter`：
-  - `bypass_method: "waf_cookies"`（需要先获取 WAF cookies，然后执行签到）
-  - `sign_in_path: "/api/user/sign_in"`
+  - `login_path: "/sign-in"`，`login_api_path: "/api/user/login"`，`api_login: true`
+  - `sign_in_path: "/api/user/checkin"`
+  - `bypass_method: null`（直接使用 `Authorization: Bearer <token>` 请求官方接口）
 - `agentrouter`：
   - `bypass_method: "waf_cookies"`（需要获取 `acw_tc`）
   - `sign_in_path: null`（查询用户信息时自动签到）

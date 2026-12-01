@@ -16,6 +16,7 @@ class ProviderConfig:
 	name: str
 	domain: str
 	login_path: str = '/login'
+	login_api_path: str = '/api/user/login'
 	sign_in_path: str | None = '/api/user/sign_in'
 	user_info_path: str = '/api/user/self'
 	api_user_key: str = 'new-api-user'
@@ -23,6 +24,7 @@ class ProviderConfig:
 	waf_cookie_names: List[str] | None = None
 	use_proxy: bool = False
 	persist_profile: bool = False
+	api_login: bool = False
 
 	def __post_init__(self):
 		required_waf_cookies = set()
@@ -46,14 +48,17 @@ class ProviderConfig:
 
 		配置格式:
 		- 基础: {"domain": "https://example.com"}
-		- 完整: {"domain": "https://example.com", "login_path": "/login", "use_proxy": true, ...}
+		- 完整: {"domain": "https://example.com", "login_path": "/sign-in", "sign_in_path": "/api/user/checkin", ...}
 		"""
 		default_use_proxy = defaults.use_proxy if defaults else False
 		default_persist_profile = defaults.persist_profile if defaults else False
+		default_api_login = defaults.api_login if defaults else False
+		domain = data.get('domain', defaults.domain) if defaults else data['domain']
 		return cls(
 			name=name,
-			domain=data['domain'],
+			domain=domain,
 			login_path=data.get('login_path', defaults.login_path if defaults else '/login'),
+			login_api_path=data.get('login_api_path', defaults.login_api_path if defaults else '/api/user/login'),
 			sign_in_path=data.get('sign_in_path', defaults.sign_in_path if defaults else '/api/user/sign_in'),
 			user_info_path=data.get('user_info_path', defaults.user_info_path if defaults else '/api/user/self'),
 			api_user_key=data.get('api_user_key', defaults.api_user_key if defaults else 'new-api-user'),
@@ -61,6 +66,7 @@ class ProviderConfig:
 			waf_cookie_names=data.get('waf_cookie_names', defaults.waf_cookie_names if defaults else None),
 			use_proxy=data.get('use_proxy', default_use_proxy),
 			persist_profile=data.get('persist_profile', default_persist_profile),
+			api_login=data.get('api_login', default_api_login),
 		)
 
 	def needs_waf_cookies(self) -> bool:
@@ -85,19 +91,22 @@ class AppConfig:
 			'anyrouter': ProviderConfig(
 				name='anyrouter',
 				domain='https://anyrouter.top',
-				login_path='/login',
-				sign_in_path='/api/user/sign_in',
+				login_path='/sign-in',
+				login_api_path='/api/user/login',
+				sign_in_path='/api/user/checkin',
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
-				bypass_method='waf_cookies',
-				waf_cookie_names=['acw_tc', 'cdn_sec_tc', 'acw_sc__v2'],
+				bypass_method=None,
+				waf_cookie_names=None,
 				use_proxy=False,
 				persist_profile=True,
+				api_login=True,
 			),
 			'agentrouter': ProviderConfig(
 				name='agentrouter',
 				domain='https://agentrouter.org',
 				login_path='/login',
+				login_api_path='/api/user/login',
 				sign_in_path=None,  # 无需签到接口，查询用户信息时自动完成签到
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
@@ -105,6 +114,7 @@ class AppConfig:
 				waf_cookie_names=['acw_tc'],
 				use_proxy=True,
 				persist_profile=False,
+				api_login=False,
 			),
 		}
 
@@ -149,31 +159,61 @@ class AppConfig:
 class AccountConfig:
 	"""账号配置"""
 
-	cookies: dict | str | None
+	cookies: dict | str | None = None
 	api_user: str | None = None
 	provider: str = 'anyrouter'
 	name: str | None = None
+	username: str | None = None
 	email: str | None = None
 	password: str | None = None
+	access_token: str | None = None
+
+	@staticmethod
+	def _normalize_optional_str(value: object) -> str | None:
+		if not isinstance(value, str):
+			return None
+		stripped = value.strip()
+		return stripped if stripped else None
+
+	@classmethod
+	def normalize_access_token(cls, value: object) -> str | None:
+		token = cls._normalize_optional_str(value)
+		if not token:
+			return None
+		if token.lower().startswith('bearer '):
+			token = token[7:].strip()
+		return token if token else None
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
 		"""从字典创建 AccountConfig"""
 		provider = data.get('provider', 'anyrouter')
 		name = data.get('name', f'Account {index + 1}')
+		api_user_raw = data.get('api_user')
+		api_user = str(api_user_raw).strip() if api_user_raw is not None and str(api_user_raw).strip() else None
 
 		return cls(
 			cookies=data.get('cookies'),
-			api_user=data.get('api_user'),
+			api_user=api_user,
 			provider=provider,
 			name=name if name else None,
-			email=data.get('email'),
-			password=data.get('password'),
+			username=cls._normalize_optional_str(data.get('username')),
+			email=cls._normalize_optional_str(data.get('email')),
+			password=data.get('password') if isinstance(data.get('password'), str) and data.get('password') else None,
+			access_token=cls.normalize_access_token(data.get('access_token')),
 		)
 
+	def has_access_token(self) -> bool:
+		"""是否配置了个人访问令牌（PAT）"""
+		return bool(self.access_token)
+
+	def get_login_identifier(self) -> str | None:
+		"""获取账密登录标识（优先 username，兼容 email）"""
+		return self.username or self.email
+
 	def has_login_credentials(self) -> bool:
-		"""是否配置了邮箱密码登录"""
-		return bool(self.email and self.password)
+		"""是否配置了用户名/邮箱密码登录"""
+		return bool(self.get_login_identifier() and self.password)
 
 	def get_display_name(self, index: int) -> str:
 		"""获取显示名称"""
@@ -205,19 +245,25 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} configuration format is incorrect')
 				return None
 
-			if 'api_user' not in account_dict:
-				has_login = account_dict.get('email') and account_dict.get('password')
-				if not has_login:
-					print(
-						f'ERROR: Account {i + 1} missing required field (api_user) - only email+password login can omit it'
-					)
-					return None
+			has_access_token = bool(AccountConfig.normalize_access_token(account_dict.get('access_token')))
+			has_login = bool(
+				(
+					AccountConfig._normalize_optional_str(account_dict.get('username'))
+					or AccountConfig._normalize_optional_str(account_dict.get('email'))
+				)
+				and isinstance(account_dict.get('password'), str)
+				and account_dict.get('password')
+			)
+			has_cookies = 'cookies' in account_dict and bool(account_dict['cookies'])
 
-			has_cookies = 'cookies' in account_dict and account_dict['cookies']
-			has_login = account_dict.get('email') and account_dict.get('password')
+			if not has_access_token and not has_login and not has_cookies:
+				print(f'ERROR: Account {i + 1} must configure access_token, username/email + password, or cookies')
+				return None
 
-			if not has_cookies and not has_login:
-				print(f'ERROR: Account {i + 1} must have either cookies or email+password')
+			if not has_access_token and not has_login and 'api_user' not in account_dict:
+				print(
+					f'ERROR: Account {i + 1} missing required field (api_user) - only access_token or username/email+password can omit it'
+				)
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:

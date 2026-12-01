@@ -234,6 +234,19 @@ async def login_with_credentials(
 		return None
 
 
+def _extract_response_message(response: httpx.Response) -> str:
+	"""从 HTTP 响应中提取服务端错误提示"""
+	try:
+		payload = response.json()
+		if isinstance(payload, dict):
+			msg = payload.get('msg') or payload.get('message')
+			if msg:
+				return str(msg)
+	except Exception:  # nosec B110
+		pass
+	return ''
+
+
 def get_user_info(client, headers, user_info_url: str):
 	"""获取用户信息"""
 	try:
@@ -251,9 +264,73 @@ def get_user_info(client, headers, user_info_url: str):
 					'used_quota': used_quota,
 					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
 				}
-		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}'}
+			msg = data.get('msg') or data.get('message') or 'Unknown error'
+			return {'success': False, 'error': f'Failed to get user info: {msg}'}
+		msg = _extract_response_message(response)
+		detail = f' ({msg})' if msg else ''
+		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}{detail}'}
 	except Exception as e:
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
+
+
+def login_via_api(
+	client,
+	account_name: str,
+	provider_config,
+	username: str,
+	password: str,
+	headers: dict,
+) -> dict[str, str] | None:
+	"""通过官方登录 API 获取短期 Bearer JWT（或兼容旧版 session + user id）。"""
+	print(f'[NETWORK] {account_name}: Logging in via API ({provider_config.login_api_path})')
+
+	login_url = f'{provider_config.domain}{provider_config.login_api_path}'
+	login_headers = headers.copy()
+	login_headers['Content-Type'] = 'application/json'
+
+	try:
+		response = client.post(
+			login_url,
+			params={'turnstile': ''},
+			json={'username': username, 'password': password},
+			headers=login_headers,
+			timeout=30,
+		)
+	except Exception as e:
+		print(f'[FAILED] {account_name}: API login request failed - {str(e)[:80]}')
+		return None
+
+	try:
+		result = response.json()
+	except json.JSONDecodeError:
+		print(f'[FAILED] {account_name}: API login failed - HTTP {response.status_code} (invalid JSON response)')
+		return None
+
+	if response.status_code != 200 or not isinstance(result, dict) or not result.get('success'):
+		msg = result.get('message') or result.get('msg') or '' if isinstance(result, dict) else ''
+		detail = f' - {msg}' if msg else ''
+		print(f'[FAILED] {account_name}: API login failed - HTTP {response.status_code}{detail}')
+		return None
+
+	data = result.get('data')
+	if not isinstance(data, dict):
+		print(f'[FAILED] {account_name}: API login failed - unexpected response payload')
+		return None
+
+	access_token = data.get('access_token')
+	if isinstance(access_token, str) and access_token.strip():
+		print(f'[SUCCESS] {account_name}: API login successful (Bearer token)')
+		return {'Authorization': f'Bearer {access_token.strip()}'}
+
+	if data.get('id') is not None:
+		print(f'[SUCCESS] {account_name}: API login successful (session)')
+		return {provider_config.api_user_key: str(data['id'])}
+
+	print(
+		f'[FAILED] {account_name}: API login requires additional verification (e.g. 2FA); '
+		'please configure a Personal Access Token (access_token) instead'
+	)
+	return None
 
 
 async def prepare_cookies(account_name: str, provider_config, user_cookies: dict) -> dict | None:
@@ -272,14 +349,14 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 			print(f'[FAILED] {account_name}: Unable to get WAF cookies')
 			return None
 	else:
-		print(f'[INFO] {account_name}: Bypass WAF not required, using user cookies directly')
+		print(f'[INFO] {account_name}: Bypass WAF not required, proceeding directly')
 
 	return {**waf_cookies, **user_cookies}
 
 
 def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	"""执行签到请求"""
-	print(f'[NETWORK] {account_name}: Executing check-in')
+	print(f'[NETWORK] {account_name}: Executing check-in ({provider_config.sign_in_path})')
 
 	checkin_headers = headers.copy()
 	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
@@ -293,12 +370,17 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 		try:
 			result = response.json()
 			if result.get('ret') == 1 or result.get('code') == 0 or result.get('success'):
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
+				reward_suffix = ''
+				data = result.get('data')
+				if isinstance(data, dict) and data.get('quota_awarded') is not None:
+					awarded = round(data['quota_awarded'] / 500000, 2)
+					reward_suffix = f' (+${awarded:.2f})'
+				print(f'[SUCCESS] {account_name}: Check-in successful!{reward_suffix}')
 				return True
 			else:
-				error_msg = result.get('msg', result.get('message', 'Unknown error'))
+				error_msg = result.get('msg') or result.get('message') or 'Unknown error'
 				already_checked_keywords = ['已经签到', '已签到', '重复签到', 'already checked', 'already signed']
-				if any(keyword in error_msg.lower() for keyword in already_checked_keywords):
+				if any(keyword in str(error_msg).lower() for keyword in already_checked_keywords):
 					print(f'[SUCCESS] {account_name}: Already checked in today')
 					return True
 				print(f'[FAILED] {account_name}: Check-in failed - {error_msg}')
@@ -311,7 +393,9 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
 				return False
 	else:
-		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
+		msg = _extract_response_message(response)
+		detail = f' ({msg})' if msg else ''
+		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}{detail}')
 		return False
 
 
@@ -362,27 +446,40 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
-	# 邮箱密码优先
-	all_cookies = None
+	# 认证优先级：个人访问令牌（PAT） > 账密登录（API 或浏览器） > 旧版 session cookies
+	all_cookies: dict | None = None
 	resolved_api_user: str | None = None
+	access_token: str | None = None
+	use_api_login = False
 	auth_method = None
-	if account.has_login_credentials():
-		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
-		assert account.email is not None and account.password is not None
-		login_result = await login_with_credentials(
-			account_name,
-			provider_config,
-			account.provider,
-			account.email,
-			account.password,
-		)
-		if login_result:
-			all_cookies = login_result.cookies
-			resolved_api_user = login_result.api_user
-			auth_method = 'email/password'
+
+	if account.has_access_token():
+		all_cookies = await prepare_cookies(account_name, provider_config, {})
+		access_token = account.access_token
+		auth_method = 'access token'
+	elif account.has_login_credentials():
+		if provider_config.api_login:
+			all_cookies = await prepare_cookies(account_name, provider_config, {})
+			use_api_login = True
+			auth_method = 'api login'
 		else:
-			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
-			return False, None, None
+			print(f'[INFO] {account_name}: Attempting email/password browser login (priority)...')
+			login_identifier = account.get_login_identifier()
+			assert login_identifier is not None and account.password is not None
+			login_result = await login_with_credentials(
+				account_name,
+				provider_config,
+				account.provider,
+				login_identifier,
+				account.password,
+			)
+			if login_result:
+				all_cookies = login_result.cookies
+				resolved_api_user = login_result.api_user
+				auth_method = 'email/password'
+			else:
+				print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
+				return False, None, None
 	else:
 		user_cookies = parse_cookies(account.cookies)
 		if not user_cookies:
@@ -391,7 +488,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 		auth_method = 'session cookies'
 
-	if not all_cookies:
+	if all_cookies is None:
 		return False, None, None
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
@@ -402,6 +499,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		account_name,
 		provider_config,
 		api_user_override=resolved_api_user,
+		access_token=access_token,
+		use_api_login=use_api_login,
 		use_proxy=provider_config.use_proxy,
 	)
 
@@ -413,6 +512,8 @@ def run_check_in_requests(
 	provider_config,
 	*,
 	api_user_override: str | None = None,
+	access_token: str | None = None,
+	use_api_login: bool = False,
 	use_proxy: bool = False,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
@@ -429,7 +530,8 @@ def run_check_in_requests(
 			print(f'[WARN] {account_name}: Provider requires proxy but CHECKIN_PROXY_URL is not set')
 
 		with httpx.Client(**client_kwargs) as client:
-			client.cookies.update(all_cookies)
+			if all_cookies:
+				client.cookies.update(all_cookies)
 
 			headers = {
 				'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
@@ -444,9 +546,28 @@ def run_check_in_requests(
 				'Sec-Fetch-Site': 'same-origin',
 			}
 
+			if access_token:
+				headers['Authorization'] = f'Bearer {access_token}'
+			elif use_api_login:
+				login_identifier = account.get_login_identifier()
+				if not login_identifier or not account.password:
+					print(f'[FAILED] {account_name}: Missing username/email or password for API login')
+					return False, None, None
+				auth_headers = login_via_api(
+					client,
+					account_name,
+					provider_config,
+					login_identifier,
+					account.password,
+					headers,
+				)
+				if auth_headers is None:
+					return False, None, None
+				headers.update(auth_headers)
+
 			api_user = api_user_override or account.api_user
 			if api_user:
-				headers[provider_config.api_user_key] = api_user
+				headers.setdefault(provider_config.api_user_key, api_user)
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
 			user_info_before = get_user_info(client, headers, user_info_url)
